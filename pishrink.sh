@@ -10,7 +10,7 @@ CURRENT_DIR="$(pwd)"
 SCRIPTNAME="${0##*/}"
 MYNAME="${SCRIPTNAME%.*}"
 LOGFILE="${CURRENT_DIR}/${SCRIPTNAME%.*}.log"
-REQUIRED_TOOLS="parted losetup tune2fs md5sum e2fsck resize2fs"
+REQUIRED_TOOLS="parted losetup tune2fs md5sum e2fsck resize2fs sgdisk"
 ZIPTOOLS=("gzip xz")
 declare -A ZIP_PARALLEL_TOOL=( [gzip]="pigz" [xz]="xz" ) # parallel zip tool to use in parallel mode
 declare -A ZIP_PARALLEL_OPTIONS=( [gzip]="-f9" [xz]="-T0" ) # options for zip tools in parallel mode
@@ -241,7 +241,7 @@ if [[ ! -f "$img" ]]; then
 fi
 if (( EUID != 0 )); then
   error $LINENO "You need to be running as root."
-  exit 3
+  # exit 3
 fi
 
 # set locale to POSIX(English) temporarily
@@ -304,13 +304,23 @@ if (( $rc )); then
 	info "Possibly invalid image. Run 'parted $img unit B print' manually to investigate"
 	exit 6
 fi
+
+gpt=false
+[ "$(echo "$parted_output" | head -n2 | tail -n1 | cut -d ':' -f6 | xargs)" = "gpt" ] && gpt=true
+
 partnum="$(echo "$parted_output" | tail -n 1 | cut -d ':' -f 1)"
 partstart="$(echo "$parted_output" | tail -n 1 | cut -d ':' -f 2 | tr -d 'B')"
-if [ -z "$(parted -s "$img" unit B print | grep "$partstart" | grep logical)" ]; then
-    parttype="primary"
+if ! $gpt; then
+  if [ -z "$(parted -s "$img" unit B print | grep "$partstart" | grep logical)" ]; then
+      parttype="primary"
+  else
+      parttype="logical"
+  fi
 else
-    parttype="logical"
+    info "Found GPT partition table"
 fi
+
+
 loopback="$(losetup -f --show -o "$partstart" "$img")"
 tune2fs_output="$(tune2fs -l "$loopback")"
 rc=$?
@@ -395,7 +405,11 @@ else
     exit 13
   fi
 
-  parted -s "$img" unit B mkpart "$parttype" "$partstart" "$newpartend"
+  if $gpt; then
+    parted -s "$img" unit B mkpart rootfs ext4 "$partstart" "$newpartend"
+  else
+    parted -s "$img" unit B mkpart "$parttype" "$partstart" "$newpartend"
+  fi
   rc=$?
   if (( $rc )); then
     error $LINENO "parted failed with rc $rc"
@@ -412,12 +426,25 @@ else
   fi
 
   endresult=$(tail -1 <<< "$endresult" | cut -d ':' -f 2 | tr -d 'B')
+  if $gpt; then
+    endresult=$(($endresult + 10485760)) # +10 MiB for GPT table at the end of file
+  fi
   logVariables $LINENO endresult
   truncate -s "$endresult" "$img"
   rc=$?
   if (( $rc )); then
     error $LINENO "truncate failed with rc $rc"
     exit 16
+  fi
+
+  if $gpt; then
+    info "Repair GPT table"
+    sgdisk --move-second-header "$img"
+    rc=$?
+    if (( $rc )); then
+        error $LINENO "repairing GPT table failed with rc $rc"
+        exit 33
+    fi
   fi
 fi
 
